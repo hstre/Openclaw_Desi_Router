@@ -26,6 +26,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from integrations.openclaw_desi_gateway.audit import verify_chain
 from integrations.openclaw_desi_gateway.cost_model import CostModel
 from integrations.openclaw_desi_gateway.engine import is_strong_model
 from integrations.openclaw_desi_gateway.gateway import GATEWAY_MODES, SHADOW, DesiGateway
@@ -109,6 +110,10 @@ def replay(
     stats["estimated_token_saving_ratio"] = round(1 - adm / base, 4) if base else 0.0
     stats["mode_distribution"] = dict(stats["mode_distribution"])
     stats["risk_distribution"] = dict(stats["risk_distribution"])
+    # Verify the append-only hash chain we just wrote.
+    chain_ok, chain_msg = verify_chain(audit_path)
+    stats["audit_chain_valid"] = chain_ok
+    stats["audit_chain_message"] = chain_msg
 
     if output_path:
         out = Path(output_path)
@@ -176,11 +181,20 @@ def render_report(stats: dict, mode: str, input_path: Path) -> str:
     lines += ["", "## Risk distribution", "", "| Risk | Count |", "|---|---|"]
     for r, c in sorted(stats["risk_distribution"].items()):
         lines.append(f"| {r} | {c} |")
+    if "audit_chain_valid" in stats:
+        state = "valid ✓" if stats["audit_chain_valid"] else "BROKEN ✗"
+        lines += [
+            "",
+            "## Audit chain",
+            "",
+            f"- Append-only hash chain: **{state}** — {stats['audit_chain_message']}",
+        ]
     lines += [
         "",
         "---",
-        "*Numbers are shadow estimates from a deterministic pre-call decision — "
-        "no claims about realized savings until enforce-mode logs exist.*",
+        "*Estimated token/cost reductions on this synthetic replay fixture. "
+        "Real savings require logs from actual OpenClaw traffic; no claims about "
+        "realized savings until enforce-mode logs exist.*",
         "",
     ]
     return "\n".join(lines)

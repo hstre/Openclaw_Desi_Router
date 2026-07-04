@@ -163,6 +163,49 @@ def needs_retrieval_lookup(req: GatewayRequest) -> bool:
     return bool(cue.search(req.user_message))
 
 
+# Maps a tool-covered task class onto the vendored deterministic desi_router
+# tool that computes it exactly ($0, no LLM).
+_TOOL_FOR_CLASS = {
+    "date_math": "datemath",
+    "unit_conversion": "units",
+    "math_arithmetic": "arithmetic",
+}
+
+
+def final_task_class(user_message: str, reasons: list[str] | None = None) -> str:
+    """desi_router.policy.classify + the code-review guard, in one place.
+
+    The vendored classifier checks arithmetic before code, so a code snippet
+    containing an operator is misread as math. When the request explicitly asks
+    for a code review we trust that verb over the incidental operator. Shared by
+    ``decide`` and ``derive_tool_route`` so both agree on the class.
+    """
+    tc = classify(user_message)
+    if tc in ("math_arithmetic", "general") and _CODE_REVIEW_VERB.search(user_message):
+        if reasons is not None:
+            reasons.append(f"reclassified {tc}->code_audit (explicit code-review request)")
+        tc = "code_audit"
+    return tc
+
+
+def derive_tool_route(req: GatewayRequest) -> dict | None:
+    """The deterministic tool route for a tool-covered request, else None.
+
+    Returned as ``tool_route`` so ``no_llm`` is operationally safe: enforce mode
+    only skips the LLM when a concrete route exists. The caller runs the named
+    desi_router tool; the gateway itself never executes it.
+    """
+    tc = final_task_class(req.user_message)
+    tool = _TOOL_FOR_CLASS.get(tc)
+    if tool is None:
+        return None
+    return {
+        "tool": tool,
+        "input": req.user_message,
+        "reason": f"'{tc}' is covered by the deterministic desi_router '{tool}' tool",
+    }
+
+
 def admit_context(
     req: GatewayRequest, context_policy: str, budget_tokens: int
 ) -> tuple[list[str], str]:
@@ -185,21 +228,26 @@ def admit_context(
         enumerate(items),
         key=lambda pair: (-_overlap_score(query_kw, pair[1]), pair[0]),
     )
-    admitted: list[str] = []
+    # Track selected *indices*, not string values — two identical context items
+    # must be admitted/rejected independently, and a value-membership rebuild
+    # ("[i for i in items if i in admitted]") would wrongly admit both copies
+    # once one is selected. Indices make admission duplicate-safe.
+    selected: set[int] = set()
     spent = 0
-    for _, item in scored:
+    for idx, item in scored:
         score = _overlap_score(query_kw, item)
         cost = estimate_tokens(item)
         if score <= 0.0:
             continue  # no lexical relation to the request at all
-        if spent + cost > budget_tokens and admitted:
+        if spent + cost > budget_tokens and selected:
             continue  # budget exhausted; keep what we have
-        admitted.append(item)
+        selected.add(idx)
         spent += cost
-    # keep original order in the admitted slice (stable for the caller)
-    admitted = [i for i in items if i in admitted]
+    # emit in original order (stable for the caller)
+    admitted = [item for idx, item in enumerate(items) if idx in selected]
+    rej_tokens = sum(estimate_tokens(item) for idx, item in enumerate(items)
+                     if idx not in selected)
     n_rej = len(items) - len(admitted)
-    rej_tokens = sum(estimate_tokens(i) for i in items if i not in admitted)
     summary = (
         f"rejected {n_rej} of {len(items)} context items (~{rej_tokens} tokens): "
         "low lexical overlap with the request or over the context budget"
@@ -215,7 +263,8 @@ def _budget_for(context_policy: str, baseline: int) -> int:
 
 
 # History tail kept per policy — must match gateway._apply_decision so the
-# savings estimate reflects what enforce mode actually sends.
+# savings estimate reflects what enforce mode actually sends. NOTE: 'state_slice'
+# is currently just a history tail (placeholder), not a real state selector.
 _HISTORY_TAIL = {"none": 0, "minimal": 4, "state_slice": 4}
 
 
@@ -281,18 +330,7 @@ class DecisionEngine:
     # -- main entry ------------------------------------------------------------
     def decide(self, req: GatewayRequest) -> GatewayDecision:
         reasons: list[str] = []
-        task_class = classify(req.user_message)
-        # Guard: desi_router.policy.classify checks arithmetic BEFORE code, so a
-        # code snippet containing an operator ("return total / len(values)") is
-        # misread as math and would be sent to the $0 arithmetic tool. When the
-        # request explicitly asks for a code review, trust that verb over the
-        # incidental operator. We correct the class here, not in the vendored
-        # classifier, to keep desi_router untouched.
-        if task_class in ("math_arithmetic", "general") and _CODE_REVIEW_VERB.search(
-            req.user_message
-        ):
-            reasons.append(f"reclassified {task_class}->code_audit (explicit code-review request)")
-            task_class = "code_audit"
+        task_class = final_task_class(req.user_message, reasons)
         reasons.append(f"task_class={task_class} (desi_router.policy.classify)")
         base = baseline_tokens(req)
         action = req.intended_action
@@ -349,7 +387,12 @@ class DecisionEngine:
             context_policy = "state_slice" if long_history else "retrieval"
             need_retrieval = not long_history or bool(req.candidate_context)
             reasons.append(
-                "memory recall: only the relevant state slice of the history matters"
+                # NOTE: state_slice here is a PLACEHOLDER — it means history-tail
+                # (last few turns) + lexical context admission, not a real state
+                # selector. A true state slice needs a Layer-9-style selector;
+                # until then treat 'state_slice' as history_tail_slice.
+                "memory recall: state_slice (history-tail + lexical admission; "
+                "placeholder for a real state selector)"
                 if long_history
                 else "memory recall: embedding_top_k retrieval beats raw history (measured)"
             )

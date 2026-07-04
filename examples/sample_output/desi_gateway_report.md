@@ -48,5 +48,9 @@
 | low | 14 |
 | medium | 2 |
 
+## Audit chain
+
+- Append-only hash chain: **valid ✓** — chain valid (22 entries)
+
 ---
-*Numbers are shadow estimates from a deterministic pre-call decision — no claims about realized savings until enforce-mode logs exist.*
+*Estimated token/cost reductions on this synthetic replay fixture. Real savings require logs from actual OpenClaw traffic; no claims about realized savings until enforce-mode logs exist.*

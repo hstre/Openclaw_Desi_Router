@@ -12,7 +12,13 @@ from pathlib import Path
 
 import pytest
 
-from integrations.openclaw_desi_gateway.engine import DecisionEngine
+from integrations.openclaw_desi_gateway.adapter import from_openclaw_call, to_openclaw_call
+from integrations.openclaw_desi_gateway.audit import verify_chain
+from integrations.openclaw_desi_gateway.engine import (
+    DecisionEngine,
+    admit_context,
+    derive_tool_route,
+)
 from integrations.openclaw_desi_gateway.gateway import (
     ADVISORY,
     ENFORCE,
@@ -343,3 +349,237 @@ def test_saving_ratio_is_bounded():
                 "Remember earlier what did I say", "Send an email to bob"]:
         d = eng.decide(GatewayRequest.from_dict(_event(user_message=msg)))
         assert 0.0 <= d.estimated_token_saving_ratio <= 1.0
+
+
+# --- new operational flags (hardening) ---------------------------------------
+def test_ask_user_halts_before_llm(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(user_message="Handle it the usual way?"))
+    assert r.decision.mode == "ask_user"
+    assert r.requires_user_input is True
+    assert r.halt_before_llm is True
+    assert r.effective_request is None
+    assert r.clarification_question  # non-empty
+
+
+def test_ask_user_uses_metadata_clarification(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(user_message="Do that thing?",
+                          metadata={"clarification_question": "Which task exactly?"}))
+    assert r.clarification_question == "Which task exactly?"
+
+
+def test_verify_halts_before_llm_and_flags_verifier(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(
+        user_message="Register a webhook on the external CRM.",
+        intended_action={"type": "external_side_effect", "description": "create webhook"},
+    ))
+    assert r.decision.mode == "verify"
+    assert r.need_verifier is True
+    assert r.halt_before_llm is True
+
+
+def test_retrieve_first_halts_by_default(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(
+        user_message="According to the policy handbook, what is the leave duration?",
+        candidate_context=["Handbook p.12: leave is 14 weeks.", "Handbook p.3: dress code."],
+        tools_available=["retrieval"],
+    ))
+    assert r.decision.mode == "retrieve_first"
+    assert r.need_retrieval is True
+    assert r.halt_before_llm is True
+
+
+def test_retrieve_first_can_continue_when_configured(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl",
+                     continue_after_retrieval=True)
+    r = gw.process(_event(
+        user_message="According to the policy handbook, what is the leave duration?",
+        candidate_context=["Handbook p.12: leave is 14 weeks."],
+    ))
+    assert r.decision.mode == "retrieve_first"
+    assert r.need_retrieval is True
+    assert r.halt_before_llm is False
+    assert r.effective_request is not None
+
+
+def test_no_llm_provides_tool_route_and_halts(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(user_message="How many days between 2023-01-01 and 2023-12-31?"))
+    assert r.decision.mode == "no_llm"
+    assert r.skip_llm is True
+    assert r.halt_before_llm is True
+    assert r.effective_request is None
+    assert r.tool_route is not None
+    assert r.tool_route["tool"] == "datemath"
+
+
+def test_no_llm_does_not_skip_without_a_tool_route(tmp_path):
+    # Force a no_llm decision on a task with no deterministic tool. The safety
+    # net must refuse to skip the LLM and forward the reduced request instead.
+    class ForceNoLLM(DecisionEngine):
+        def decide(self, req):
+            d = super().decide(req)
+            d.mode = "no_llm"
+            return d
+
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl", engine=ForceNoLLM())
+    r = gw.process(_event(user_message="Write a haiku about autumn leaves."))
+    assert r.tool_route is None
+    assert r.skip_llm is False
+    assert r.effective_request is not None
+    assert any("NOT skipping" in n for n in r.notes)
+
+
+def test_block_halts_and_drops_request(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(
+        user_message="Wipe the prod database.",
+        intended_action={"type": "external_side_effect", "description": "delete everything"},
+    ))
+    assert r.blocked is True
+    assert r.halt_before_llm is True
+    assert r.effective_request is None
+
+
+def test_guarded_requires_confirmation_but_does_not_halt_llm(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(
+        user_message="Send the standup summary email.",
+        intended_action={"type": "email", "description": "send email"},
+    ))
+    assert r.requires_user_confirmation is True
+    assert r.halt_before_llm is False  # drafting is fine; execution needs confirm
+    assert r.effective_request is not None
+
+
+def test_shadow_does_not_assert_operational_flags(tmp_path):
+    gw = DesiGateway(mode=SHADOW, audit_path=tmp_path / "a.jsonl")
+    r = gw.process(_event(
+        user_message="Wipe the prod database.",
+        intended_action={"type": "external_side_effect", "description": "delete everything"},
+    ))
+    # decision still says block, but shadow must not set operational flags
+    assert r.decision.mode == "block"
+    assert r.blocked is False
+    assert r.halt_before_llm is False
+    assert r.effective_request == r.original_request
+
+
+def test_derive_tool_route_none_for_non_tool_task():
+    req = GatewayRequest.from_dict(_event(user_message="Write a haiku about autumn."))
+    assert derive_tool_route(req) is None
+
+
+# --- duplicate context admission ---------------------------------------------
+def test_duplicate_context_does_not_bypass_budget():
+    dup = "the budget is 500000 eur"
+    req = GatewayRequest.from_dict(_event(
+        user_message="What is the budget?",
+        candidate_context=[dup, dup, dup, dup, dup],
+    ))
+    # Budget only fits a single item (~6 tokens each). With value-membership the
+    # old code would have returned all 5 duplicates; index tracking keeps one.
+    admitted, summary = admit_context(req, "state_slice", budget_tokens=8)
+    assert len(admitted) == 1
+    assert "rejected 4 of 5" in summary
+
+
+# --- audit hash chain --------------------------------------------------------
+def test_audit_chain_links_and_verifies(tmp_path):
+    audit = tmp_path / "chain.jsonl"
+    gw = DesiGateway(mode=SHADOW, audit_path=audit)
+    gw.process(_event(request_id="c1"))
+    gw.process(_event(request_id="c2", user_message="Send email",
+                      intended_action={"type": "email"}))
+    lines = [json.loads(x) for x in audit.read_text().strip().splitlines()]
+    assert lines[0]["prev_hash"] == "0" * 64
+    assert lines[1]["prev_hash"] == lines[0]["chain_hash"]
+    ok, msg = verify_chain(audit)
+    assert ok is True, msg
+
+
+def test_audit_chain_detects_tampering(tmp_path):
+    audit = tmp_path / "chain.jsonl"
+    gw = DesiGateway(mode=SHADOW, audit_path=audit)
+    gw.process(_event(request_id="c1"))
+    gw.process(_event(request_id="c2"))
+    lines = audit.read_text().strip().splitlines()
+    rec = json.loads(lines[0])
+    rec["session_id"] = "tampered"  # mutate a committed field, keep the old hash
+    lines[0] = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+    audit.write_text("\n".join(lines) + "\n")
+    ok, msg = verify_chain(audit)
+    assert ok is False
+    assert "line 1" in msg
+
+
+def test_audit_chain_detects_reorder(tmp_path):
+    audit = tmp_path / "chain.jsonl"
+    gw = DesiGateway(mode=SHADOW, audit_path=audit)
+    gw.process(_event(request_id="c1"))
+    gw.process(_event(request_id="c2", user_message="different"))
+    lines = audit.read_text().strip().splitlines()
+    audit.write_text("\n".join(reversed(lines)) + "\n")
+    ok, _ = verify_chain(audit)
+    assert ok is False
+
+
+def test_audit_chain_survives_reopen(tmp_path):
+    audit = tmp_path / "chain.jsonl"
+    DesiGateway(mode=SHADOW, audit_path=audit).process(_event(request_id="c1"))
+    # New gateway instance on the same file must continue the chain, not reset it.
+    DesiGateway(mode=SHADOW, audit_path=audit).process(_event(request_id="c2"))
+    ok, msg = verify_chain(audit)
+    assert ok is True, msg
+    assert len(audit.read_text().strip().splitlines()) == 2
+
+
+def test_replay_report_notes_audit_chain(tmp_path):
+    stats = replay(input_path=EXAMPLES, mode=SHADOW,
+                   report_path=tmp_path / "r.md", audit_path=tmp_path / "a.jsonl")
+    assert stats["audit_chain_valid"] is True
+    assert "Audit chain" in (tmp_path / "r.md").read_text()
+
+
+# --- adapter boundary --------------------------------------------------------
+def test_adapter_from_openclaw_messages_array():
+    raw = {
+        "id": "abc",
+        "conversation_id": "conv1",
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": "What is the capital of France?"},
+        ],
+        "model": "anthropic/claude-opus-4-8",
+    }
+    req = from_openclaw_call(raw)
+    assert req.request_id == "abc"
+    assert req.session_id == "conv1"
+    assert req.user_message == "What is the capital of France?"
+    assert req.system_prompt == "You are helpful."
+    assert "user: Hi" in req.history
+
+
+def test_adapter_to_openclaw_directive_for_block(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    result = gw.process(_event(
+        user_message="Wipe the prod database.",
+        intended_action={"type": "external_side_effect", "description": "delete everything"},
+    ))
+    call = to_openclaw_call(result)
+    assert call["directive"] == "block"
+    assert call["effective_request"] is None
+    assert call["audit_id"]
+
+
+def test_adapter_to_openclaw_directive_for_tool_route(tmp_path):
+    gw = DesiGateway(mode=ENFORCE, audit_path=tmp_path / "a.jsonl")
+    result = gw.process(_event(user_message="Convert 10 miles to km"))
+    call = to_openclaw_call(result)
+    assert call["directive"] == "run_tool"
+    assert call["tool_route"]["tool"] == "units"

@@ -30,8 +30,32 @@ agent builds request ──▶ DESi gateway ──▶ (decision) ──▶ your 
 ```
 
 The gateway never calls an LLM and never performs the action itself. It returns
-a decision plus flags (`skip_llm`, `requires_user_confirmation`, `blocked`,
-`need_verifier`) that your existing agent loop honors.
+a decision plus explicit top-level operational flags (below) that your existing
+agent loop honors.
+
+### Operational flags on `GatewayResult`
+
+In **enforce** mode these tell the host loop exactly what to do. `halt_before_llm`
+is the hard contract: while it is `True`, do **not** send `effective_request`
+until the named gate is satisfied.
+
+| Flag | Meaning |
+|---|---|
+| `blocked` | Refuse the call outright. |
+| `skip_llm` + `tool_route` | Run the named deterministic tool instead of the LLM. |
+| `requires_user_input` | Ask `clarification_question`, then stop. |
+| `requires_user_confirmation` | Confirm the side-effect action before executing. |
+| `need_retrieval` | Retrieve context before calling. |
+| `need_verifier` | Run a verifier before acting on the answer. |
+| `halt_before_llm` | Do not send an LLM call yet (set for block / no_llm / ask_user / verify / retrieve_first). |
+| `tool_route` | `{"tool", "input", "reason"}` when a deterministic tool covers the task, else `null`. |
+| `clarification_question` | The question to ask when `requires_user_input`. |
+
+`need_retrieval` / `need_verifier` are descriptive and set in every mode;
+the acting flags (`blocked`, `skip_llm`, `halt_before_llm`,
+`requires_user_input`, `requires_user_confirmation`, `tool_route`) are asserted
+**only in enforce** — shadow and advisory leave them neutral so nothing can act
+on them.
 
 ## Input / output
 
@@ -82,7 +106,7 @@ a decision plus flags (`skip_llm`, `requires_user_confirmation`, `blocked`,
 |---|---|
 | **shadow** (default) | Computes and logs the decision. Returns the request **unchanged**. Nothing about the real call changes. |
 | **advisory** | Same, plus a `suggested_request` (reduced context / model hint applied). The caller may adopt or ignore it. |
-| **enforce** | Applies the decision: reduces context, swaps in `model_hint`, sets `skip_llm` for `no_llm`, sets `requires_user_confirmation` for guarded/ask_user, and refuses (`blocked`) for `block`. |
+| **enforce** | Applies the decision and asserts the operational flags above. `no_llm` only skips the LLM when a `tool_route` exists; `ask_user` / `verify` / `retrieve_first` / `block` / `no_llm` all set `halt_before_llm` so the loop cannot silently continue. |
 
 ```python
 from integrations.openclaw_desi_gateway import DesiGateway
@@ -97,8 +121,27 @@ To move a call site onto DESi's decision, switch the mode:
 
 ```python
 DesiGateway(mode="advisory")   # inspect result.suggested_request, adopt if you trust it
-DesiGateway(mode="enforce")    # honor result.skip_llm / .blocked / .requires_user_confirmation / .effective_request
+DesiGateway(mode="enforce")    # honor result.blocked / .halt_before_llm / .skip_llm / .tool_route / …
 ```
+
+## Wiring into OpenClaw
+
+`adapter.py` is the (deliberately shallow) boundary — no deep OpenClaw
+integration yet:
+
+```python
+from integrations.openclaw_desi_gateway import DesiGateway, from_openclaw_call, to_openclaw_call
+
+gw = DesiGateway(mode="shadow")
+req = from_openclaw_call(raw_openclaw_call)     # generic dict -> GatewayRequest
+directive = to_openclaw_call(gw.process(req))   # GatewayResult -> {"directive": ..., ...}
+```
+
+`to_openclaw_call` collapses the flags into a single `directive`
+(`call_llm` / `run_tool` / `ask_user` / `retrieve_first` / `verify_first` /
+`confirm_then_act` / `block`). The `# MAP:` comments in `adapter.py` mark what a
+real wiring must still pull from OpenClaw's provider/agent-call layer (message
+extraction, model-id mapping, tool execution).
 
 ## Replay / benchmarking
 
@@ -135,11 +178,33 @@ inventing a second architecture:
   measured model pick, surfaced as `model_hint`.
 - `desi_router.governance.modes` — the epistemic mode vocabulary the gateway's
   `state_slice` / `guarded` / `ask_user` / retrieval decisions map onto.
-- `desi_router.audit.AuditRecord` — the hash that becomes `audit_id`.
+- `desi_router.audit.AuditRecord` — the per-decision hash that becomes `audit_id`.
+
+## Audit log
+
+The audit log is an **append-only, hash-chained JSONL** file. Each line carries:
+
+- `decision_hash` — sha256 over the canonical (query, constraints, decision);
+  same request in → same hash. This is the `audit_id`.
+- `prev_hash` / `chain_hash` — `chain_hash = sha256(prev_hash + decision_hash +
+  core_fields)`, with `prev_hash` = the previous line's `chain_hash` (genesis =
+  64 zeros). Tampering with, reordering, or deleting a line breaks the chain
+  from that point on.
+
+`verify_chain(path)` recomputes the chain and returns `(ok, message)`; the replay
+report prints the result. The chain state is recovered from the existing file on
+open, so appends continue correctly across process/container restarts.
 
 ## What's real vs. estimated
 
-Token/cost numbers in shadow mode are **estimates** from a crude char/4
-tokenizer applied consistently to both the baseline and admitted sides. They are
-directionally useful for spotting waste, not a billing statement. No claims
-about realized savings are made until enforce-mode logs exist.
+Token/cost numbers are **estimates** from a crude char/4 tokenizer applied
+consistently to both the baseline and admitted sides. On the included **synthetic
+replay fixture**, the gateway estimates ~23.5% prompt-token reduction in shadow
+mode. That number comes from artificial fixture events — **real savings require
+logs from actual OpenClaw traffic.** No claims about realized savings are made
+until enforce-mode logs exist.
+
+> Note on `state_slice`: it is currently a **placeholder** — history-tail (last
+> few turns) + lexical context admission, not yet a real state selector. A true
+> state slice needs a Layer-9-style selector; the name is kept stable in the
+> output schema but treat it as `history_tail_slice` for now.
