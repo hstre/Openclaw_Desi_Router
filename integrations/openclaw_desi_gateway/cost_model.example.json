@@ -1,0 +1,14 @@
+{
+  "_comment": "Example input-token prices per 1M tokens (USD). Maintain your own copy; the gateway reports token savings only when no cost config is supplied.",
+  "default_input_per_1m_usd": 2.5,
+  "models": {
+    "meta-llama/llama-3.2-3b-instruct": {"input_per_1m_usd": 0.05, "output_per_1m_usd": 0.34},
+    "google/gemini-2.5-flash-lite": {"input_per_1m_usd": 0.10, "output_per_1m_usd": 0.40},
+    "ibm-granite/granite-4.1-8b": {"input_per_1m_usd": 0.06, "output_per_1m_usd": 0.25},
+    "openai/gpt-4o-mini": {"input_per_1m_usd": 0.15, "output_per_1m_usd": 0.60},
+    "anthropic/claude-haiku-4.5": {"input_per_1m_usd": 1.00, "output_per_1m_usd": 5.00},
+    "anthropic/claude-sonnet-4.6": {"input_per_1m_usd": 3.00, "output_per_1m_usd": 15.00},
+    "anthropic/claude-opus-4-8": {"input_per_1m_usd": 15.00, "output_per_1m_usd": 75.00},
+    "openai/gpt-4o": {"input_per_1m_usd": 2.50, "output_per_1m_usd": 10.00}
+  }
+}
